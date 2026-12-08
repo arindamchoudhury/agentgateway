@@ -1,0 +1,83 @@
+# Builds Sekisho's patched agentgateway and pushes it to GitHub's registry.
+# This is not an official agentgateway release.
+#
+# To publish: push a tag such as sekisho-v1.8.1-1. Never use a v*.*.* tag,
+# which starts upstream's release workflow.
+name: Sekisho image
+
+on:
+  push:
+    tags:
+    - "sekisho-v*"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/agentgateway-sekisho
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+        - arch: amd64
+          runner: ubuntu-24.04
+        - arch: arm64
+          runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+    - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+    - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    - id: build
+      uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+      with:
+        context: .
+        platforms: linux/${{ matrix.arch }}
+        build-args: |
+          VERSION=${{ github.ref_name }}
+          GIT_REVISION=${{ github.sha }}
+        labels: |
+          org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          org.opencontainers.image.revision=${{ github.sha }}
+          org.opencontainers.image.description=agentgateway with Sekisho's patches. Not an official agentgateway release.
+        outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+    - name: Record the digest
+      env:
+        DIGEST: ${{ steps.build.outputs.digest }}
+      run: mkdir digests && touch "digests/${DIGEST#sha256:}"
+    - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+      with:
+        name: digest-${{ matrix.arch }}
+        path: digests/*
+        if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        path: digests
+        pattern: digest-*
+        merge-multiple: true
+    - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+    - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    - name: Publish one tag for both architectures
+      working-directory: digests
+      env:
+        TAG: ${{ github.ref_name }}
+      run: |
+        tag="${TAG#sekisho-v}"
+        docker buildx imagetools create -t "$IMAGE:$tag" $(printf "$IMAGE@sha256:%s " *)
+        docker buildx imagetools inspect "$IMAGE:$tag"
