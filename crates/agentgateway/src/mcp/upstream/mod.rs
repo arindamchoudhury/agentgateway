@@ -87,20 +87,20 @@ impl IncomingRequestContext {
 		req
 			.extensions_mut()
 			.extend(self.request.extensions().clone());
-		let explicit_auto_hostname = req
-			.extensions()
-			.get::<crate::http::filters::AutoHostname>()
-			.is_some_and(|auto| auto.explicit);
-		if explicit_auto_hostname {
-			let authority = req.uri().authority().map(|a| strng::new(a.as_str()));
-			if let Some(authority) = authority
-				&& let Some(auto) = req
-					.extensions_mut()
-					.get_mut::<crate::http::filters::AutoHostname>()
-				&& auto.target.is_none()
-			{
-				auto.target = Some(authority);
-			}
+		// Auto hostname rewrite runs later, after the incoming authority has replaced the target's
+		// below, so record the target's authority now. By default, leave out a port of 80 or 443:
+		// the URI says `http` even where the connection uses TLS.
+		let authority = req.uri().authority().cloned();
+		if let Some(authority) = authority
+			&& let Some(auto) = req
+				.extensions_mut()
+				.get_mut::<crate::http::filters::AutoHostname>()
+			&& auto.target.is_none()
+		{
+			auto.target = Some(match authority.port_u16() {
+				Some(80 | 443) if !auto.explicit => strng::new(authority.host()),
+				_ => strng::new(authority.as_str()),
+			});
 		}
 		for (k, v) in self.request.headers() {
 			// Remove headers we do not want to propagate to the backend
@@ -917,6 +917,41 @@ mod tests {
 		);
 		assert_eq!(req.headers().get(http::header::HOST), None);
 		assert_eq!(req.uri().path(), "/mcp");
+	}
+
+	#[test]
+	fn incoming_request_context_keeps_the_targets_host_for_default_auto() {
+		for (upstream, host) in [
+			("http://tools.corp:8000/mcp", "tools.corp:8000"),
+			("http://10.0.0.5:8000/mcp", "10.0.0.5:8000"),
+			("http://[fd00::5]:8000/mcp", "[fd00::5]:8000"),
+			("http://tools.corp:80/mcp", "tools.corp"),
+			("http://tools.corp:443/mcp", "tools.corp"),
+		] {
+			let mut parts = ::http::Request::builder()
+				.uri("http://gateway.example/mcp")
+				.body(())
+				.unwrap()
+				.into_parts()
+				.0;
+			parts.extensions.insert(crate::http::filters::AutoHostname {
+				explicit: false,
+				target: None,
+			});
+			let ctx = IncomingRequestContext::new(&parts);
+			let mut req = ::http::Request::builder()
+				.uri(upstream)
+				.body(crate::http::Body::empty())
+				.unwrap();
+
+			ctx.apply(&mut req).unwrap();
+
+			let auto = req
+				.extensions()
+				.get::<crate::http::filters::AutoHostname>()
+				.unwrap();
+			assert_eq!(auto.target.as_deref(), Some(host), "{upstream}");
+		}
 	}
 
 	fn ctx_with_headers(headers: &[(&str, &str)]) -> IncomingRequestContext {
